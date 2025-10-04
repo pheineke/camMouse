@@ -50,6 +50,16 @@ def get_index_tip_norm(results) -> Optional[Tuple[float, float]]:
     return float(tip.x), float(tip.y)
 
 
+# New helper to get both index and thumb tips (normalized 0..1)
+def get_index_and_thumb_tips_norm(results) -> Optional[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    if not results.multi_hand_landmarks:
+        return None
+    hand_landmarks = results.multi_hand_landmarks[0]
+    it = hand_landmarks.landmark[mp_hands.HandLandmark.INDEX_FINGER_TIP]
+    tt = hand_landmarks.landmark[mp_hands.HandLandmark.THUMB_TIP]
+    return (float(it.x), float(it.y)), (float(tt.x), float(tt.y))
+
+
 def calibrate_roi(cap, hands) -> Optional[Tuple[float, float, float, float]]:
     """
     Interactive calibration using your index fingertip as a pointer.
@@ -206,9 +216,21 @@ def main():
         rx1, ry1, rx2, ry2 = cfg["roi"]
 
         # Smoothing filter for mouse movements
-        smoothing = 0.3  # 0..1, higher -> follow target more quickly
+        smoothing = 0.5  # 0..1, higher -> follow target more quickly
         prev_x = None
         prev_y = None
+
+        # Gesture state
+        PINCH_ON_NORM = 0.030   # tighten/loosen if it misfires
+        PINCH_OFF_NORM = 0.035
+        CLICK_MAX_DURATION = 1.00  # quick pinch-release -> click
+        DRAG_HOLD_DURATION = 1.5  # hold pinch this long (or move) -> start drag
+        DRAG_MOVE_THRESHOLD_PX = max(12, int(0.01 * min(screen_w, screen_h)))
+
+        pinch_active = False       # logical pinch state (with hysteresis)
+        drag_active = False
+        pinch_start_time = 0.0
+        pinch_start_pos = (0, 0)
 
         prev_time = time.time()
         fps = 0.0
@@ -229,6 +251,9 @@ def main():
             cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 255, 0), 2)
 
             tip = get_index_tip_norm(results)
+            # Also get thumb tip for pinch detection
+            tips_pair = get_index_and_thumb_tips_norm(results)
+
             if tip:
                 tx, ty = tip
                 # Visual marker
@@ -255,8 +280,71 @@ def main():
                 except Exception:
                     # Ignore sporadic backend errors
                     pass
+
+                # Gesture logic: pinch = index+thumb together
+                if tips_pair is not None:
+                    (ix, iy), (tx_thumb, ty_thumb) = tips_pair
+                    pinch_dist = float(np.hypot(ix - tx_thumb, iy - ty_thumb))
+
+                    # Draw a line between tips and show distance
+                    cv2.line(frame, (int(ix * w), int(iy * h)), (int(tx_thumb * w), int(ty_thumb * h)), (0, 200, 255), 2)
+                    draw_text(frame, f"pinch d={pinch_dist:.3f}", (20, 90))
+
+                    pinch_now = pinch_active
+                    if not pinch_active and pinch_dist < PINCH_ON_NORM:
+                        pinch_now = True
+                    elif pinch_active and pinch_dist > PINCH_OFF_NORM:
+                        pinch_now = False
+
+                    # State transitions
+                    if not pinch_active and pinch_now:
+                        pinch_active = True
+                        pinch_start_time = time.time()
+                        pinch_start_pos = (sm_x, sm_y)
+                        # Not a drag yet; wait for hold or movement
+
+                    elif pinch_active and not pinch_now:
+                        # Pinch released
+                        duration = time.time() - pinch_start_time
+                        moved = int(np.hypot(sm_x - pinch_start_pos[0], sm_y - pinch_start_pos[1]))
+                        if drag_active:
+                            try:
+                                pyautogui.mouseUp()
+                            except Exception:
+                                pass
+                            drag_active = False
+                        else:
+                            # Quick pinch -> click
+                            if duration <= CLICK_MAX_DURATION and moved <= DRAG_MOVE_THRESHOLD_PX:
+                                try:
+                                    pyautogui.click()
+                                except Exception:
+                                    pass
+                        pinch_active = False
+
+                    # While pinch held, decide if we should start drag
+                    if pinch_active and not drag_active:
+                        duration = time.time() - pinch_start_time
+                        moved = int(np.hypot(sm_x - pinch_start_pos[0], sm_y - pinch_start_pos[1]))
+                        if duration >= DRAG_HOLD_DURATION or moved >= DRAG_MOVE_THRESHOLD_PX:
+                            try:
+                                pyautogui.mouseDown()
+                            except Exception:
+                                pass
+                            drag_active = True
+
+                    # If dragging, cursor movement already handled by moveTo above
+
             else:
                 draw_text(frame, "No hand detected", (20, 30), (0, 0, 255))
+                # If we lose the hand mid-drag, release for safety
+                if drag_active:
+                    try:
+                        pyautogui.mouseUp()
+                    except Exception:
+                        pass
+                    drag_active = False
+                pinch_active = False
 
             # FPS estimate
             now = time.time()
@@ -265,6 +353,12 @@ def main():
                 fps = 0.9 * fps + 0.1 * (1.0 / dt)
             prev_time = now
             draw_text(frame, f"FPS: {fps:.1f}", (20, 60))
+
+            # HUD for gesture state
+            status = "PINCH" if pinch_active else "OPEN"
+            if drag_active:
+                status = "DRAG"
+            draw_text(frame, f"Gesture: {status}", (20, 120), (0, 255, 255))
 
             draw_text(frame, "Hotkeys: c=calibrate  q/ESC=quit", (20, h - 20))
 
